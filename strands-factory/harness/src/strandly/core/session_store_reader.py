@@ -110,7 +110,9 @@ class SessionStoreReader:
         boto_session: Any | None = None,
         client: Any | None = None,
         local_dir: str | None = None,
+        blob: Any | None = None,
     ) -> None:
+        self._blob = blob  # an Azure Blob store (``read_bytes``); wins over bucket/local_dir
         self._bucket = bucket
         self._region = region
         self._boto_session = boto_session
@@ -131,6 +133,8 @@ class SessionStoreReader:
 
     def read(self, key: str) -> bytes | None:
         """The bytes stored under ``key``, or ``None`` when absent."""
+        if self._blob is not None:
+            return self._blob.read_bytes(key)  # type: ignore[no-any-return]
         if not self._bucket:
             path = self._local_dir / key
             return path.read_bytes() if path.is_file() else None

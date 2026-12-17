@@ -1,0 +1,30 @@
+# The platform-neutral SANDBOX image: Dockerfile.sandbox's box (same tools, same non-root `sandbox`
+# user) serving shell + files over HTTP (http_server.py) instead of the AgentCore Runtime contract,
+# for the `local` (Docker Compose) and `azure` (Container Apps) platforms.
+#
+# Layered on the AgentCore sandbox image rather than copied from it, so the toolchain is defined once:
+#   docker build -f sandbox/Dockerfile.sandbox -t strandly-sandbox sandbox/
+#   docker build -f sandbox/Dockerfile.sandbox-http --build-arg SANDBOX_BASE_IMAGE=strandly-sandbox \
+#       -t strandly-sandbox-http sandbox/
+# (Dockerfile.sandbox is linux/arm64; build both for the platform you run on.)
+#
+# Run it with STRANDLY_SANDBOX_TOKEN set (it refuses to start without one), mount a volume at
+# /mnt/workspace to keep sessions across restarts, and see http_server.py's docstring: sessions share
+# one container and uid, so this is weaker isolation than AgentCore's VM per session.
+ARG SANDBOX_BASE_IMAGE=strandly-sandbox-lite
+FROM ${SANDBOX_BASE_IMAGE}
+
+# starlette + uvicorn already arrive with bedrock-agentcore in the base image; this only pins the
+# floor http_server.py needs and costs nothing when satisfied.
+COPY requirements-sandbox-http.txt /app/requirements-sandbox-http.txt
+USER root
+RUN pip install --no-cache-dir -r /app/requirements-sandbox-http.txt
+COPY http_server.py /app/http_server.py
+RUN chown sandbox:sandbox /app/http_server.py
+# Non-root, as in the base image (the workspace and /app are the sandbox user's).
+USER sandbox
+WORKDIR /mnt/workspace
+
+EXPOSE 8080
+# tini (ENTRYPOINT from the base image) reaps the orphans a backgrounded command leaves.
+CMD ["python", "/app/http_server.py"]

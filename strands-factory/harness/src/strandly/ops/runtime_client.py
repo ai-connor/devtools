@@ -106,8 +106,52 @@ def _client(region: str, *, launch: bool) -> Any:
     )
 
 
+# --- HTTP runtimes (local Compose, Azure Container Apps) ------------------------------------------
+#
+# A runtime "ARN" that starts with http(s):// is the base URL of a runtime that serves the same
+# ``/invocations`` contract outside AgentCore. Every caller (poller, Slack, schedules, portal) passes
+# the value through unchanged, so nothing else needs to know which platform it is on. The shared
+# secret, when set, is sent as a bearer token (``STRANDLY_RUNTIME_TOKEN``) and checked by the app.
+
+RUNTIME_SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
+
+
+def is_http_runtime(runtime_arn: str) -> bool:
+    return runtime_arn.startswith(("http://", "https://"))
+
+
+def _http_request(runtime_url: str, session_id: str, payload: dict[str, Any], *, accept: str) -> Any:
+    import urllib.request
+
+    from strandly.core.session_ids import runtime_session_id
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": accept,
+        RUNTIME_SESSION_HEADER: runtime_session_id(session_id),
+    }
+    token = os.environ.get("STRANDLY_RUNTIME_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+        runtime_url.rstrip("/") + "/invocations",
+        data=json.dumps(payload).encode(),
+        headers=headers,
+        method="POST",
+    )
+    return urllib.request.urlopen(request, timeout=INVOKE_READ_TIMEOUT_S)  # noqa: S310 — http(s) only, checked by caller
+
+
 def _invoke(runtime_arn: str, region: str, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     from strandly.core.session_ids import runtime_session_id
+
+    if is_http_runtime(runtime_arn):
+        with _http_request(runtime_arn, session_id, payload, accept="application/json") as resp:
+            raw = resp.read().decode()
+        try:
+            return json.loads(raw) if raw else {}  # type: ignore[no-any-return]
+        except json.JSONDecodeError:
+            return {"raw": raw}
 
     resp = _client(region, launch=is_launch(payload)).invoke_agent_runtime(
         agentRuntimeArn=runtime_arn,
@@ -226,6 +270,16 @@ def stream_run(
     as ``data: {json}\\n\\n`` per :func:`strandly.serve.agentcore_app`'s ``_event_dict``.
     """
     from strandly.core.session_ids import runtime_session_id
+
+    if is_http_runtime(runtime_arn):
+        with _http_request(
+            runtime_arn,
+            session_id,
+            {"prompt": prompt, "sessionId": session_id, "mode": "stream"},
+            accept="text/event-stream",
+        ) as http_resp:
+            yield from _parse_sse(iter(http_resp))
+        return
 
     resp = _client(region, launch=True).invoke_agent_runtime(
         agentRuntimeArn=runtime_arn,

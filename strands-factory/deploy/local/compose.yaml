@@ -1,0 +1,92 @@
+# Strands Factory on your machine: the agent runtime, a command sandbox, DynamoDB Local and an S3 stand-in.
+#
+#   cp deploy/local/env.example deploy/local/.env     # add a model key and tokens
+#   docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
+#   curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
+#        -d '{"prompt":"hello","sessionId":"demo-0001","mode":"stream"}' http://localhost:8080/invocations
+#
+# State lives in the dynamodb-data and s3-data volumes. `docker compose down -v` erases it.
+name: strandly
+
+x-aws-local: &aws-local
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+  AWS_ENDPOINT_URL_S3: http://s3:9090
+
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:2.5.4
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/data"]
+    user: root
+    volumes: ["dynamodb-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:8000 || exit 1"]
+      interval: 5s
+      retries: 20
+
+  # An S3 API stand-in for the session store (any S3-compatible server works; set AWS_ENDPOINT_URL_S3).
+  s3:
+    image: adobe/s3mock:latest
+    environment: {COMPILED_BUCKETS: "", initialBuckets: strandly-sessions, retainFilesOnExit: "true", root: /data}
+    volumes: ["s3-data:/data"]
+
+  init:
+    image: docker.io/library/python:3.13-slim-bookworm
+    command: ["sh", "-c", "pip install -q boto3 && python /init_local.py"]
+    environment:
+      <<: *aws-local
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+    volumes: ["./init_local.py:/init_local.py:ro"]
+    depends_on:
+      dynamodb: {condition: service_healthy}
+      s3: {condition: service_started}
+    restart: "no"
+
+  sandbox-base:
+    build:
+      context: ../../sandbox
+      dockerfile: Dockerfile.sandbox-lite
+    image: strandly-sandbox-lite
+    profiles: [build-only]
+
+  sandbox:
+    build:
+      context: ../../sandbox
+      dockerfile: Dockerfile.sandbox-http
+      args: {SANDBOX_BASE_IMAGE: base}
+      additional_contexts: {base: "service:sandbox-base"}
+    environment:
+      STRANDLY_SANDBOX_TOKEN: ${STRANDLY_SANDBOX_TOKEN:?set STRANDLY_SANDBOX_TOKEN in deploy/local/.env}
+    volumes: ["sandbox-workspace:/mnt/workspace"]
+    # The sandbox runs the model's commands and has open egress (git clone, pip, npm). It holds no
+    # agent secret.
+
+  agent:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+      STRANDLY_RUN_LEDGER_TABLE: strandly-run-ledger
+      STRANDLY_WORK_PRODUCT_TABLE: strandly-work-products
+      STRANDLY_SANDBOX_URL: http://sandbox:8080
+      STRANDLY_SANDBOX_TOKEN: ${STRANDLY_SANDBOX_TOKEN}
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+      STRANDLY_MODEL: ${STRANDLY_MODEL:-anthropic/claude-sonnet-5-5}
+      # Model keys and OPENAI_BASE_URL reach the agent through env_file; passing them here as empty
+      # strings would override an unset default (an empty OPENAI_BASE_URL is not "unset").
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+      sandbox: {condition: service_started}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+volumes:
+  dynamodb-data:
+  s3-data:
+  sandbox-workspace:

@@ -1,0 +1,3 @@
+# Extra runtime deps of http_server.py (Dockerfile.sandbox-http), on top of the base sandbox image.
+starlette>=0.40
+uvicorn>=0.30

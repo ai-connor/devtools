@@ -1752,18 +1752,18 @@ def _build_reader() -> LedgerReader | None:
     table_name = os.environ.get("RUN_LEDGER_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_table
 
-    return LedgerReader(boto3.resource("dynamodb").Table(table_name))
+    return LedgerReader(open_table(table_name, key="run_ledger"))
 
 
 def _build_title_store() -> SessionTitleStore | None:
     table_name = os.environ.get("RUN_LEDGER_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_resource
 
-    return SessionTitleStore(boto3.resource("dynamodb"), table_name)
+    return SessionTitleStore(open_resource({table_name: "run_ledger"}), table_name)
 
 
 def _build_work_product_reader() -> WorkProductReader | None:
@@ -1772,9 +1772,9 @@ def _build_work_product_reader() -> WorkProductReader | None:
     table_name = os.environ.get("STRANDLY_WORK_PRODUCT_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_table
 
-    return WorkProductReader(boto3.resource("dynamodb").Table(table_name))
+    return WorkProductReader(open_table(table_name, key="work_product"))
 
 
 def _build_invoker() -> RuntimeInvoker | None:

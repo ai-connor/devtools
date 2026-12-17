@@ -76,3 +76,43 @@ def test_the_use_github_token_never_leaks_into_the_sandbox():
     config = Config(values={"STRANDLY_SANDBOX_RUNTIME_ARN": ARN, "STRANDLY_GITHUB_TOKEN": "ghp_full"})
     sandbox = build_sandbox(config)
     assert sandbox._github_token is None  # type: ignore[union-attr]
+
+
+def test_a_sandbox_url_selects_the_http_sandbox():
+    from strandly.sandbox.http import HttpSandbox
+
+    config = Config(
+        values={
+            "STRANDLY_SANDBOX_URL": "http://sandbox:8080/",
+            "STRANDLY_SANDBOX_TOKEN": "tok",
+            "STRANDLY_SANDBOX_GIT_TOKEN": "ghs_sandbox",
+            "STRANDLY_GITHUB_TOKEN": "ghp_agent",
+            "STRANDLY_GIT_AUTHOR_NAME": "Bot",
+        }
+    )
+    sandbox = build_sandbox(config, RuntimeContext(session_key="gh-repo-issue-42"))
+    assert isinstance(sandbox, HttpSandbox)
+    assert sandbox.url == "http://sandbox:8080"
+    assert sandbox.session_id == sandbox_session_id("gh-repo-issue-42")
+    assert sandbox._github_token == "ghs_sandbox"  # never the use_github token
+    assert sandbox.git_author_name == "Bot" and sandbox.git_author_email == "strandly@localhost"
+    assert sandbox.ready is False  # lazy: nothing was contacted
+
+
+def test_the_runtime_arn_wins_over_a_sandbox_url():
+    config = Config(
+        values={"STRANDLY_SANDBOX_RUNTIME_ARN": ARN, "STRANDLY_SANDBOX_URL": "http://x", "STRANDLY_SANDBOX_TOKEN": "t"}
+    )
+    assert isinstance(build_sandbox(config), RuntimeSandbox)
+
+
+def test_a_sandbox_url_without_a_token_fails_closed():
+    with pytest.raises(SandboxNotConfiguredError, match="STRANDLY_SANDBOX_TOKEN"):
+        build_sandbox(Config(values={"STRANDLY_SANDBOX_URL": "http://sandbox:8080"}))
+
+
+def test_the_unconfigured_error_names_both_options():
+    with pytest.raises(SandboxNotConfiguredError) as excinfo:
+        build_sandbox(Config(values={}))
+    assert "STRANDLY_SANDBOX_RUNTIME_ARN" in str(excinfo.value)
+    assert "STRANDLY_SANDBOX_URL" in str(excinfo.value)

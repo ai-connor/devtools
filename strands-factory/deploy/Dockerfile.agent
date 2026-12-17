@@ -1,0 +1,35 @@
+# The agent runtime as a plain container, for Docker Compose and Azure Container Apps.
+# (On AWS the same code ships as an AgentCore code zip; see infra/scripts/build_agent_bundle.py.)
+# Build from the strands-factory directory:  docker build -f deploy/Dockerfile.agent -t strandly-agent .
+FROM docker.io/library/python:3.13-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates curl tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 strandly
+
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE NOTICE build.py ./
+COPY harness ./harness
+COPY cli ./cli
+# Install the dependencies and run from source: the wheel build also packages the web portal, which
+# this runtime does not serve.
+RUN python - <<'PY' > /tmp/requirements.txt
+import tomllib
+p = tomllib.load(open("pyproject.toml", "rb"))["project"]
+deps = list(p["dependencies"])
+for extra in ("http", "agentcore", "mcp", "s3", "azure"):
+    deps += p["optional-dependencies"][extra]
+print("\n".join(d for d in deps if not d.startswith("strandly-mcp")))
+PY
+RUN pip install --no-cache-dir -r /tmp/requirements.txt ./cli/strandly-mcp
+ENV PYTHONPATH=/app/harness/src:/app/cli/src
+
+COPY harness/main.py /app/main.py
+USER strandly
+ENV STRANDLY_PLATFORM=local PORT=8080 PYTHONUNBUFFERED=1
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s \
+    CMD curl -fs http://127.0.0.1:8080/ping || exit 1
+ENTRYPOINT ["tini", "--"]
+CMD ["python", "/app/main.py"]

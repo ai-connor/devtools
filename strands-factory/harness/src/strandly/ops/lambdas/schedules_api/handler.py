@@ -554,6 +554,8 @@ def _wiring() -> dict[str, Any]:
     if not _wired:
         import boto3
 
+        from strandly.platform.tables import open_table
+
         settings = ScheduleSettings.from_env()
         _wired["service"] = (
             ScheduleService.from_settings(settings, launcher=launch_within_budget)
@@ -561,7 +563,7 @@ def _wiring() -> dict[str, Any]:
             else None
         )
         ledger = os.environ.get(ENV_RUN_LEDGER_TABLE)
-        _wired["runs"] = RunsReader(boto3.resource("dynamodb").Table(ledger)) if ledger else None
+        _wired["runs"] = RunsReader(open_table(ledger, key="run_ledger")) if ledger else None
         people_table = os.environ.get(PEOPLE_TABLE_ENV)
         _wired["people"] = (
             PeopleDirectory(boto3.client("dynamodb"), people_table) if people_table else None

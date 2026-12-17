@@ -49,10 +49,10 @@ def ledger_table_factory(config: Config) -> Callable[[], Any]:
 
     def table() -> Any:
         if "table" not in cache:
-            import boto3
+            from strandly.platform.tables import open_table
 
-            session = boto3.Session(region_name=config.aws_region) if config.aws_region else boto3.Session()
-            cache["table"] = session.resource("dynamodb").Table(config.run_ledger_table or "")
+            cache["table"] = open_table(
+                config.run_ledger_table or "", region=config.aws_region, key="run_ledger")
         return cache["table"]
 
     return table

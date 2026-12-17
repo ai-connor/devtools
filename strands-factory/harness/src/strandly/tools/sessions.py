@@ -143,7 +143,13 @@ def build_sessions_tool(
 
     @cache
     def resource() -> Any:
-        return session().resource("dynamodb")
+        from strandly.platform import is_aws
+        from strandly.platform.tables import open_resource
+
+        if is_aws():
+            return session().resource("dynamodb")
+        table = config.run_ledger_table or ""
+        return open_resource({table: "run_ledger"}, region=config.aws_region)
 
     return make_sessions_tool(
         lambda: resource().Table(config.run_ledger_table or ""),

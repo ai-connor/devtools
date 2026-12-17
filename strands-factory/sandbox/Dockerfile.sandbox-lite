@@ -1,0 +1,29 @@
+# A multi-arch (amd64 + arm64) sandbox base for the `local` and `azure` platforms.
+#
+# Dockerfile.sandbox is the AgentCore image: arm64 only, with per-architecture pinned downloads
+# (Ollama, gh, rustup, Chromium). Azure Container Apps runs amd64, and a laptop may be either, so this
+# base keeps the everyday toolchain from Debian packages and leaves the heavy extras out. Use
+# Dockerfile.sandbox as SANDBOX_BASE_IMAGE when you need those and run on arm64.
+FROM docker.io/library/python:3.13-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git openssh-client ca-certificates tar gzip xz-utils bzip2 patch curl jq ripgrep \
+        gcc g++ make libc6-dev tini pkg-config libssl-dev fd-find unzip zip rsync sqlite3 \
+        nodejs npm \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /uvx /usr/local/bin/
+RUN pip install --no-cache-dir awscli
+
+COPY strandly_sandbox_auth.py strandly_sandbox_auth.mjs /opt/strandly/
+RUN useradd --create-home --uid 1000 sandbox \
+    && mkdir -p /mnt/workspace /app \
+    && ln -s /mnt/workspace /home/sandbox/work \
+    && chown -R sandbox:sandbox /mnt/workspace /app
+USER sandbox
+WORKDIR /mnt/workspace
+ENV PYTHONPATH=/opt/strandly PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 GIT_TERMINAL_PROMPT=0 \
+    GIT_PAGER=cat PAGER=cat STRANDLY_SANDBOX_WORKSPACE=/mnt/workspace
+ENTRYPOINT ["/usr/bin/tini", "--"]

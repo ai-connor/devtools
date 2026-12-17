@@ -343,10 +343,9 @@ class WorkProductStore:
     def table(self) -> Any:
         """The boto3 DynamoDB ``Table`` resource, built lazily (cached)."""
         if self._table is None:
-            import boto3
+            from strandly.platform.tables import open_table
 
-            session = boto3.Session(region_name=self.region) if self.region else boto3.Session()
-            self._table = session.resource("dynamodb").Table(self.table_name)
+            self._table = open_table(self.table_name, region=self.region, key="work_product")
         return self._table
 
 

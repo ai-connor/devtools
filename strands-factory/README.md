@@ -45,6 +45,7 @@ A deployment is a profile JSON file plus a set of AWS CDK stacks. Follow [Deploy
 | [Using Strands Factory](docs/using-strands-factory.md) | Pick a surface, schedule work, and know who can do what |
 | [Architecture](docs/architecture.md) | Understand the runtimes, the request flow, and the trust boundaries |
 | [Deploy your own](docs/deploy.md) | Stand up Strands Factory in your AWS account |
+| [Run on local, Azure, or AWS](docs/platforms.md) | Run the agent with Docker Compose or on Azure Container Apps, and see what each platform supports |
 | [Operations](docs/operations.md) | Run the sandbox, watch alarms, and fix common failures |
 | [Security model](docs/security.md) | Decide what to give the agent, see what it stores, and know how to shut it off |
 
