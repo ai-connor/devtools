@@ -35,6 +35,7 @@ param tables array = [
   'strandly-run-ledger'
   'strandly-work-products'
   'strandly-session-titles'
+  'strandly-schedules'
 ]
 
 var suffix = uniqueString(resourceGroup().id)
@@ -264,6 +265,8 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
           { name: 'STRANDLY_COSMOS_DATABASE', value: 'strandly' }
           { name: 'STRANDLY_RUN_LEDGER_TABLE', value: 'strandly-run-ledger' }
           { name: 'STRANDLY_WORK_PRODUCT_TABLE', value: 'strandly-work-products' }
+          { name: 'STRANDLY_SCHEDULES_TABLE', value: 'strandly-schedules' }
+          { name: 'STRANDLY_RUNTIME_ARN', value: 'https://${name}-agent.${env.properties.defaultDomain}' }
           { name: 'STRANDLY_SANDBOX_URL', value: 'https://${sandboxApp.properties.configuration.ingress.fqdn}' }
           { name: 'STRANDLY_SANDBOX_TOKEN', secretRef: 'sandbox-token' }
           { name: 'STRANDLY_RUNTIME_TOKEN', secretRef: 'runtime-token' }
@@ -275,6 +278,48 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
     }
   }
   dependsOn: [ kvAccess, blobAccess, cosmosAccess, acrPull ]
+}
+
+// The scheduler: there is no EventBridge Scheduler here, so a Container Apps Job on a one-minute cron
+// runs one tick (ops/schedules/tick.py) that fires the jobs that are due from the Cosmos jobs table,
+// through the agent's own HTTP API. Fires are at about one-minute granularity.
+@description('Run the scheduler job (fires scheduled jobs every minute).')
+param schedulerEnabled bool = true
+
+resource schedulerJob 'Microsoft.App/jobs@2024-03-01' = if (schedulerEnabled) {
+  name: '${name}-scheduler'
+  location: location
+  identity: { type: 'UserAssigned', userAssignedIdentities: { '${identity.id}': {} } }
+  properties: {
+    environmentId: env.id
+    configuration: {
+      triggerType: 'Schedule'
+      replicaTimeout: 120
+      replicaRetryLimit: 0
+      scheduleTriggerConfig: { cronExpression: '* * * * *', parallelism: 1, replicaCompletionCount: 1 }
+      registries: registries
+      secrets: [ { name: 'runtime-token', value: runtimeToken } ]
+    }
+    template: {
+      containers: [ {
+        name: 'scheduler'
+        image: agentImage
+        command: [ 'python', '-m', 'strandly.ops.schedules.tick', '--once' ]
+        resources: { cpu: json('0.5'), memory: '1Gi' }
+        env: [
+          { name: 'STRANDLY_PLATFORM', value: 'azure' }
+          { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+          { name: 'STRANDLY_KEY_VAULT_URL', value: vault.properties.vaultUri }
+          { name: 'STRANDLY_COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
+          { name: 'STRANDLY_COSMOS_DATABASE', value: 'strandly' }
+          { name: 'STRANDLY_SCHEDULES_TABLE', value: 'strandly-schedules' }
+          { name: 'STRANDLY_RUNTIME_ARN', value: 'https://${agentApp.properties.configuration.ingress.fqdn}' }
+          { name: 'STRANDLY_RUNTIME_TOKEN', secretRef: 'runtime-token' }
+        ]
+      } ]
+    }
+  }
+  dependsOn: [ kvAccess, cosmosAccess, acrPull ]
 }
 
 output agentUrl string = 'https://${agentApp.properties.configuration.ingress.fqdn}'

@@ -222,3 +222,33 @@ def _differ(want: datetime | None, have: datetime | None) -> bool:
     if (want is None) != (have is None):
         return True
     return bool(want and have and abs((want - have).total_seconds()) > 1)
+
+
+class TickTimer:
+    """The timer of a platform with no schedule service: nothing to create or keep in step.
+
+    On ``local`` and ``azure`` a periodic tick (:mod:`strandly.ops.schedules.tick`) reads the jobs
+    table and fires what is due, so the table is the only schedule and can never drift. This keeps
+    the :class:`JobTimer` interface so :class:`ScheduleService` and its reconcile pass are unchanged:
+    every job counts as already scheduled and in step.
+    """
+
+    group = "tick"
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def upsert(self, job: Job) -> None:
+        return None
+
+    def delete(self, job_id: str) -> bool:
+        return True
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        return {"Name": job_id}
+
+    def names(self) -> list[str]:
+        return [job.id for job in self._store.list_jobs(consistent=True)]
+
+    def drifted(self, job: Job, actual: dict[str, Any]) -> bool:
+        return False

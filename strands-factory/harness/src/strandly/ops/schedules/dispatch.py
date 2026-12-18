@@ -106,12 +106,13 @@ def send(config: Config, session_id: str, prompt: str, extra: dict[str, Any], *,
 
     arn = runtime_client.resolve_runtime_arn(config.get(RUNTIME_ARN))
     region = runtime_client.resolve_region(config.get(AWS_REGION))
-    if not arn or not region:
+    # A container runtime (Compose, Azure) is a base URL and needs no AWS region.
+    if not arn or not (region or runtime_client.is_http_runtime(arn)):
         detail = f"runtime_arn={arn!r} region={region!r} (set STRANDLY_RUNTIME_ARN / AWS_REGION)"
         logger.error("scheduled: cannot dispatch %s: %s", label, detail)
         return RunOutcome(ERROR, session_id, detail="Runtime is not configured")
     try:
-        resp: Any = runtime_client.launch_run(arn, region, session_id, prompt, extra)
+        resp: Any = runtime_client.launch_run(arn, region or "", session_id, prompt, extra)
     except Exception as e:  # noqa: BLE001 — a failed launch is reported, never raised
         if runtime_client.launch_maybe_accepted(e) or isinstance(e, UnicodeDecodeError):
             # Sent, answer lost: the run may be live, so it is neither retried nor an error.

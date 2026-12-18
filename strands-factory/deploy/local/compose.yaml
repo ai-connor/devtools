@@ -1,36 +1,31 @@
-# Strands Factory on your machine: the agent runtime, a command sandbox, DynamoDB Local and an S3 stand-in.
+# Strands Factory on your machine: the agent runtime, a command sandbox, moto (DynamoDB and S3 APIs).
 #
 #   cp deploy/local/env.example deploy/local/.env     # add a model key and tokens
 #   docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
 #   curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
 #        -d '{"prompt":"hello","sessionId":"demo-0001","mode":"stream"}' http://localhost:8080/invocations
 #
-# State lives in the dynamodb-data and s3-data volumes. `docker compose down -v` erases it.
+# Table and bucket state is in memory (moto): it resets whenever the stack restarts.
 name: strandly
 
 x-aws-local: &aws-local
   AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
   AWS_ACCESS_KEY_ID: local
   AWS_SECRET_ACCESS_KEY: local
-  AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
-  AWS_ENDPOINT_URL_S3: http://s3:9090
+  AWS_ENDPOINT_URL_DYNAMODB: http://moto:5000
+  AWS_ENDPOINT_URL_S3: http://moto:5000
 
 services:
-  dynamodb:
-    image: amazon/dynamodb-local:2.5.4
-    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/data"]
-    user: root
-    volumes: ["dynamodb-data:/data"]
+  # One Python process serves both the DynamoDB and S3 APIs (moto, Apache 2.0). State is in memory:
+  # it is gone after a restart, and `init` recreates the tables and bucket.
+  moto:
+    image: docker.io/library/python:3.13-slim-bookworm
+    command: ["sh", "-c", "pip install -q 'moto[server]==5.*' && exec moto_server -H 0.0.0.0 -p 5000"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:8000 || exit 1"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request as u; u.urlopen('http://localhost:5000/moto-api/')\""]
       interval: 5s
-      retries: 20
-
-  # An S3 API stand-in for the session store (any S3-compatible server works; set AWS_ENDPOINT_URL_S3).
-  s3:
-    image: adobe/s3mock:latest
-    environment: {COMPILED_BUCKETS: "", initialBuckets: strandly-sessions, retainFilesOnExit: "true", root: /data}
-    volumes: ["s3-data:/data"]
+      retries: 40
 
   init:
     image: docker.io/library/python:3.13-slim-bookworm
@@ -40,8 +35,7 @@ services:
       STRANDLY_SESSION_BUCKET: strandly-sessions
     volumes: ["./init_local.py:/init_local.py:ro"]
     depends_on:
-      dynamodb: {condition: service_healthy}
-      s3: {condition: service_started}
+      moto: {condition: service_healthy}
     restart: "no"
 
   sandbox-base:
@@ -74,6 +68,8 @@ services:
       STRANDLY_SESSION_BUCKET: strandly-sessions
       STRANDLY_RUN_LEDGER_TABLE: strandly-run-ledger
       STRANDLY_WORK_PRODUCT_TABLE: strandly-work-products
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_RUNTIME_ARN: http://agent:8080  # the agent's own URL: scheduled runs and run_now launch through it
       STRANDLY_SANDBOX_URL: http://sandbox:8080
       STRANDLY_SANDBOX_TOKEN: ${STRANDLY_SANDBOX_TOKEN}
       STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
@@ -86,7 +82,58 @@ services:
       sandbox: {condition: service_started}
     extra_hosts: ["host.docker.internal:host-gateway"]
 
+  # The Maintainer Portal: the built web app and the dashboard API on one port, for visibility into
+  # sessions, transcripts, tool calls and the chat. Build the web bundle once first:
+  #   (cd strands-factory && python build.py web)
+  # No sign-in: it holds the runtime token, so it is published on loopback only.
+  portal:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: strandly-portal
+    command: ["python", "/app/dashboard/api/local_server.py"]
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      RUN_LEDGER_TABLE: strandly-run-ledger
+      STRANDLY_RUN_LEDGER_TABLE: strandly-run-ledger  # the schedules API reads past runs from it
+      STRANDLY_WORK_PRODUCT_TABLE: strandly-work-products
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+      STRANDLY_RUNTIME_ARN: http://agent:8080
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+      PORTAL_DIST: /portal
+      PORT: "8081"
+    volumes: ["../../dashboard/web-next/dist:/portal:ro"]
+    ports: ["127.0.0.1:8081:8081"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8081/config.json || exit 1"]
+      interval: 15s
+      start_period: 20s
+    depends_on:
+      init: {condition: service_completed_successfully}
+      agent: {condition: service_healthy}
+
+  # The scheduler: fires the scheduled jobs that are due (the local stand-in for EventBridge Scheduler;
+  # see ops/schedules/tick.py). Jobs are created from the portal's Schedules tab or by the agent.
+  scheduler:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: strandly-portal
+    command: ["python", "-m", "strandly.ops.schedules.tick", "--interval", "30"]
+    healthcheck: {disable: true}  # no HTTP port; the image's /ping check is for the agent
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_RUNTIME_ARN: http://agent:8080
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+    depends_on:
+      init: {condition: service_completed_successfully}
+      agent: {condition: service_healthy}
+
 volumes:
-  dynamodb-data:
-  s3-data:
   sandbox-workspace:

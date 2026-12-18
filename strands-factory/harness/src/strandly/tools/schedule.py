@@ -477,6 +477,9 @@ def schedule_settings(config: Config) -> ScheduleSettings | None:
 def service_from_settings(settings: ScheduleSettings) -> ScheduleService:
     """The service the agent uses: AWS clients from the runtime's role, and ``run_now`` through
     the invoker Lambda (the runtime does not invoke itself)."""
+    if settings.platform != "aws":
+        # No invoker Lambda off AWS: ``run_now`` launches through the runtime's HTTP API.
+        return ScheduleService.from_settings(settings)
     import boto3
     from botocore.config import Config as BotoConfig
 

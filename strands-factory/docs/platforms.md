@@ -12,14 +12,17 @@ The agent runtime, its tools and its prompt are the same on every platform. `STR
 | Agent runtime | AgentCore Runtime (code zip) | `agent` container | Container App, external ingress |
 | Runtime auth | SigV4 | Bearer token (`STRANDLY_RUNTIME_TOKEN`) | Bearer token |
 | Sandbox | AgentCore sandbox runtime, a VM per session | `sandbox` container, a directory per session | Container App, internal ingress, Azure Files workspace |
-| Session store | S3 | S3 stand-in (`adobe/s3mock`) | Blob Storage |
-| Run ledger, work products | DynamoDB | DynamoDB Local | Cosmos DB for NoSQL (serverless) |
+| Session store | S3 | moto (S3 API) | Blob Storage |
+| Run ledger, work products | DynamoDB | moto (DynamoDB API) | Cosmos DB for NoSQL (serverless) |
 | Config and secrets | Secrets Manager | `.env` file | Key Vault (`strandly-config` secret) |
 | Models | Bedrock | Any harness model string: `anthropic/`, `openai/`, `ollama/` | Any harness model string, for example `openai/` against an Azure OpenAI endpoint |
 | Long-term memory, transcript | AgentCore Memory | Off | Off |
-| Ingress surfaces (GitHub poller, Slack, schedules, portal) | Yes | Not yet | Not yet |
+| Scheduler | EventBridge Scheduler + invoker Lambda | `scheduler` container: a tick loop over the jobs table | Container Apps Job on a one-minute cron: a tick over the jobs table |
+| Scheduled-jobs table | DynamoDB | moto (DynamoDB API) | Cosmos DB |
+| Web portal | CloudFront + Cognito | `portal` container on loopback, no sign-in | Not yet |
+| Ingress surfaces (GitHub poller, Slack) | Yes | Not yet | Not yet |
 
-"Off" and "Not yet" are real gaps: those features need AWS today. Memory fails open, so the agent still runs without it, but a session keeps only its snapshot, and session search falls back to keywords. The portal, the GitHub mention poller, Slack and schedules are AWS Lambda services; on the other platforms you call the runtime directly (below) or from your own ingress.
+"Off" and "Not yet" are real gaps: those features need AWS today. Memory fails open, so the agent still runs without it, but a session keeps only its snapshot, and session search falls back to keywords. The GitHub mention poller and Slack are AWS Lambda services; on the other platforms you call the runtime directly (below) or from your own ingress.
 
 ## Sandbox isolation is weaker off AWS
 
@@ -36,7 +39,7 @@ cp deploy/local/env.example deploy/local/.env
 docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
 ```
 
-The sandbox image builds on `sandbox/Dockerfile.sandbox-lite`, a multi-arch image (Container Apps runs amd64). `init` creates the DynamoDB Local tables and the S3 bucket, then the agent starts on `127.0.0.1:8080`. Send a message and stream the reply:
+The sandbox image builds on `sandbox/Dockerfile.sandbox-lite`, a multi-arch image (Container Apps runs amd64). `init` creates the moto tables and the S3 bucket, then the agent starts on `127.0.0.1:8080`. Send a message and stream the reply:
 
 ```bash
 curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
@@ -46,7 +49,22 @@ curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: app
 
 Without `"mode":"stream"` the call returns `{"status":"accepted","taskId":...}` at once. Poll with `{"action":"poll","taskId":...,"sessionId":...}`. `deploy/local/.env` is read by the agent as its config, so any `STRANDLY_*` key from [Deploy your own](deploy.md#configure-integrations) works there. To use a local model, set `STRANDLY_MODEL=ollama/<model>`, or for any OpenAI-compatible server that serves the Responses API set `STRANDLY_MODEL=openai/<model-id>`, `OPENAI_API_KEY` and `OPENAI_BASE_URL=http://<host>:<port>/v1`. Containers cannot resolve host-only names such as Tailscale MagicDNS short names; use the IP.
 
-The local stack reaches DynamoDB Local and an S3 stand-in through the standard `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` overrides, so no AWS account is involved and the code path is the one that runs on AWS.
+### Web portal (visibility)
+
+Build the web bundle once (`python build.py web`, needs node), then `docker compose ... up --build` also starts the **Maintainer Portal** at <http://localhost:8081>: the same web app as on AWS, with sessions, full transcripts (model text, tool calls and results), live streaming and the chat. A `portal` container serves the built bundle and runs the dashboard API's `route()` against moto, and talks to the agent over HTTP.
+
+There is no sign-in. The portal holds the runtime token, so it is published on loopback (`127.0.0.1:8081`) only; do not expose it. The Schedules tab works (see Scheduler below); the Issues/PRs/Today tabs need a GitHub token (Settings). Set `STRANDLY_PORTAL_GITHUB_ORGS`, `STRANDLY_PORTAL_AGENT_LOGIN` and `STRANDLY_PORTAL_MAINTAINERS_ORG`/`_TEAM` in `.env` to scope them.
+
+The local stack reaches moto (one Python process serving the DynamoDB and S3 APIs, Apache 2.0, in memory, so state resets on restart) through the standard `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` overrides, so no AWS account is involved and the code path is the one that runs on AWS.
+
+### Scheduler
+
+AWS runs each scheduled job as an EventBridge Scheduler schedule that invokes a Lambda. Neither Compose nor Azure has that, so the jobs table is the only schedule and a periodic **tick** (`python -m strandly.ops.schedules.tick`) fires what is due through the same `ScheduleService.fire()` the Lambda uses. A fire window is claimed per occurrence, so an overlapping or repeated tick never runs a job twice. Create jobs from the portal's Schedules tab (the portal acts as the operator) or, from a verified team request, with the agent's `schedule` tool.
+
+- **Local:** the `scheduler` service ticks every 30 seconds and a job fires within about that of its time.
+- **Azure:** a Container Apps Job (`<name>-scheduler`, one-minute cron, `tick --once`) fires jobs from the Cosmos `strandly-schedules` container, so fires are at one-minute granularity. Set `schedulerEnabled=false` to skip it.
+
+Limits are the AWS ones (recurring jobs at least an hour apart). Check jobs (`schedule` tool's watch/check kind) need the AWS check-runner Lambda and report an error on these platforms. A raw `/invocations` call carries no verified requester, so the agent's `schedule` tool is read-only there, exactly as on AWS.
 
 ## Azure: Container Apps
 

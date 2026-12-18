@@ -442,11 +442,15 @@ class RuntimeInvoker:
 
     def client(self) -> Any:
         if self._client is None:
+            if self._runtime_arn.startswith(("http://", "https://")):
+                return None
             self._client = self._make_client(launch=False)
         return self._client
 
     def launch_client(self) -> Any:
         if self._launch_client is None:
+            if self._runtime_arn.startswith(("http://", "https://")):
+                return None
             self._launch_client = self._make_client(launch=True)
         return self._launch_client
 
@@ -476,6 +480,19 @@ class RuntimeInvoker:
             raise
 
     def _invoke_with(self, client: Any, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from strandly.ops.runtime_client import _http_request, is_http_runtime
+
+        if client is None and is_http_runtime(self._runtime_arn):
+            # A container runtime (Docker Compose, Azure): the "ARN" is its base URL.
+            with _http_request(self._runtime_arn, session_id, payload, accept="application/json") as http_resp:
+                text = http_resp.read().decode()
+            try:
+                parsed = json.loads(text) if text else {}
+            except json.JSONDecodeError:
+                parsed = text
+            if not isinstance(parsed, dict):
+                raise RuntimeBadResponse(session_id)
+            return parsed
         resp = client.invoke_agent_runtime(
             agentRuntimeArn=self._runtime_arn,
             runtimeSessionId=_runtime_session_id(session_id),

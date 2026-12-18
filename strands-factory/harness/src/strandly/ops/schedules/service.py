@@ -51,8 +51,9 @@ from strandly.ops.schedules.model import (
     utcnow,
 )
 from strandly.ops.schedules.store import ConflictError, JobStore
-from strandly.ops.schedules.timer import JobTimer, TimerSettings, error_code
+from strandly.ops.schedules.timer import JobTimer, TickTimer, TimerSettings, error_code
 from strandly.ops.watches.model import LEGACY_MIGRATING
+from strandly.platform import AWS, AZURE, platform_name
 
 logger = logging.getLogger(__name__)
 
@@ -322,10 +323,22 @@ class ScheduleSettings:
     region: str | None = None
     max_active: int = DEFAULT_MAX_ACTIVE
     dlq_arn: str | None = None
+    platform: str = "aws"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ScheduleSettings | None:
         env = os.environ if env is None else env
+        platform = platform_name(env)
+        if platform != AWS:
+            # No EventBridge Scheduler or invoker Lambda: the table is the schedule and a tick fires
+            # it (``tick.py``), so only the table is needed.
+            table = env.get(ENV_TABLE, "")
+            if not table:
+                return None
+            return cls(
+                table, "", "", "", region=env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION") or None,
+                max_active=max_active(env.get(ENV_MAX_ACTIVE)), platform=platform,
+            )
         values = [env.get(k, "") for k in (ENV_TABLE, ENV_GROUP, ENV_TARGET_ARN, ENV_ROLE_ARN)]
         if not all(values):
             return None
@@ -336,6 +349,18 @@ class ScheduleSettings:
             max_active=max_active(env.get(ENV_MAX_ACTIVE)),
             dlq_arn=env.get(ENV_DLQ_ARN) or None,
         )
+
+
+def _open_store(settings: ScheduleSettings) -> Any:
+    """The jobs store off AWS: the DynamoDB client (DynamoDB Local through the standard endpoint
+    override) on ``local``, Cosmos DB on ``azure``."""
+    if settings.platform == AZURE:
+        from strandly.platform.jobstore_cosmos import open_job_store
+
+        return open_job_store(settings.table)
+    import boto3
+
+    return JobStore(boto3.Session(region_name=settings.region).client("dynamodb"), settings.table)
 
 
 def max_active(raw: str | None) -> int:
@@ -362,7 +387,7 @@ class ScheduleService:
     def __init__(
         self,
         store: JobStore,
-        timer: JobTimer,
+        timer: JobTimer | TickTimer,
         *,
         skills: Callable[[], Iterable[str]] | None = builtin_skill_names,
         clock: Callable[[], datetime] = utcnow,
@@ -388,6 +413,10 @@ class ScheduleService:
 
     @classmethod
     def from_settings(cls, settings: ScheduleSettings, **kwargs: Any) -> ScheduleService:
+        if settings.platform != AWS:
+            store = _open_store(settings)
+            kwargs.setdefault("max_active", settings.max_active)
+            return cls(store, TickTimer(store), **kwargs)
         import boto3
 
         session = boto3.Session(region_name=settings.region)

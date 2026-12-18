@@ -26,6 +26,8 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt ./cli/strandly-mcp
 ENV PYTHONPATH=/app/harness/src:/app/cli/src
 
 COPY harness/main.py /app/main.py
+# The dashboard API, for the local portal service (deploy/local/compose.yaml).
+COPY dashboard/api ./dashboard/api
 USER strandly
 ENV STRANDLY_PLATFORM=local PORT=8080 PYTHONUNBUFFERED=1
 EXPOSE 8080

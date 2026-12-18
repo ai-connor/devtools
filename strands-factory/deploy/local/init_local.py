@@ -1,4 +1,4 @@
-"""Create the DynamoDB Local tables and the S3 bucket the local stack needs (idempotent).
+"""Create the moto tables and the S3 bucket the local stack needs (idempotent).
 
 Keys and index names mirror ``infra/stacks/data_stack.py``; ``tests/platform/test_local_schema.py``
 keeps the two in step.
@@ -27,6 +27,8 @@ TABLES: dict[str, tuple[str, str, str | None, dict[str, tuple[str, str | None]]]
         "strandly-people", "person_id", None,
         {"by_github": ("github_login", None), "by_slack": ("slack_user_id", None), "by_cognito": ("cognito_sub", None)},
     ),
+    # The scheduled jobs and their revisions (``ops/schedules/store.py``).
+    "STRANDLY_SCHEDULES_TABLE": ("strandly-schedules", "id", "sk", {}),
 }
 
 
