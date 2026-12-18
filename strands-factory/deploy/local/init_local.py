@@ -1,4 +1,4 @@
-"""Create the moto tables and the S3 bucket the local stack needs (idempotent).
+"""Create the kumo tables and the S3 bucket the local stack needs (idempotent).
 
 Keys and index names mirror ``infra/stacks/data_stack.py``; ``tests/platform/test_local_schema.py``
 keeps the two in step.
