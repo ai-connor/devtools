@@ -76,6 +76,9 @@ mcp = ["mcp", "strands-agents-mcp-server==0.4.0", "uv>=0.13.4"]
 s3 = ["boto3"]
 # Azure platform (STRANDLY_PLATFORM=azure): Cosmos DB tables (platform/tables.py) and Entra auth.
 azure = ["azure-cosmos>=4.7,<5", "azure-identity>=1.17,<2", "azure-storage-blob>=12.19,<13", "azure-keyvault-secrets>=4.8,<5"]
+# Any MongoDB-protocol server (STRANDLY_TABLE_BACKEND=mongo): FerretDB, Cosmos DB for MongoDB vCore,
+# Amazon DocumentDB (platform/tables.py, platform/jobstore_mongo.py).
+mongo = ["pymongo>=4.9,<5"]
 # aws-opentelemetry-distro pulls the OTLP exporter + auto-instrumentation and provides the
 # `opentelemetry-instrument` the deployed runtime's entrypoint runs under (emits traces).
 observability = ["aws-opentelemetry-distro"]
@@ -94,7 +97,7 @@ dev = [
 ]
 # Everything: every runtime capability + dev/test deps. `pip install -e ".[all]"` and forget it.
 all = [
-    "strands-factory[http,agentcore,mcp,acp,s3,azure,observability,dev,deploy]",
+    "strands-factory[http,agentcore,mcp,acp,s3,azure,mongo,observability,dev,deploy]",
 ]
 
 [project.scripts]

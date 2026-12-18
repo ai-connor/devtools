@@ -12,13 +12,13 @@ The agent runtime, its tools and its prompt are the same on every platform. `STR
 | Agent runtime | AgentCore Runtime (code zip) | `agent` container | Container App, external ingress |
 | Runtime auth | SigV4 | Bearer token (`STRANDLY_RUNTIME_TOKEN`) | Bearer token |
 | Sandbox | AgentCore sandbox runtime, a VM per session | `sandbox` container, a directory per session | Container App, internal ingress, Azure Files workspace |
-| Session store | S3 | kumo (S3 API) | Blob Storage |
-| Run ledger, work products | DynamoDB | kumo (DynamoDB API) | Cosmos DB for NoSQL (serverless) |
+| Session store | S3 | SeaweedFS (S3 API) | Blob Storage |
+| Run ledger, work products | DynamoDB | FerretDB (Mongo API) | Cosmos DB for NoSQL (serverless) |
 | Config and secrets | Secrets Manager | `.env` file | Key Vault (`strandly-config` secret) |
 | Models | Bedrock | Any harness model string: `anthropic/`, `openai/`, `ollama/` | Any harness model string, for example `openai/` against an Azure OpenAI endpoint |
 | Long-term memory, transcript | AgentCore Memory | Off | Off |
 | Scheduler | EventBridge Scheduler + invoker Lambda | `scheduler` container: a tick loop over the jobs table | Container Apps Job on a one-minute cron: a tick over the jobs table |
-| Scheduled-jobs table | DynamoDB | kumo (DynamoDB API) | Cosmos DB |
+| Scheduled-jobs table | DynamoDB | FerretDB (Mongo API) | Cosmos DB |
 | Web portal | CloudFront + Cognito | `portal` container on loopback, no sign-in | Not yet |
 | Ingress surfaces (GitHub poller, Slack) | Yes | Not yet | Not yet |
 
@@ -39,7 +39,7 @@ cp deploy/local/env.example deploy/local/.env
 docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
 ```
 
-The sandbox image builds on `sandbox/Dockerfile.sandbox-lite`, a multi-arch image (Container Apps runs amd64). `init` creates the kumo tables and the S3 bucket, then the agent starts on `127.0.0.1:8080`. Send a message and stream the reply:
+The sandbox image builds on `sandbox/Dockerfile.sandbox-lite`, a multi-arch image (Container Apps runs amd64). `init` creates the S3 bucket (FerretDB creates its collections on first use), then the agent starts on `127.0.0.1:8080`. Send a message and stream the reply:
 
 ```bash
 curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
@@ -51,11 +51,11 @@ Without `"mode":"stream"` the call returns `{"status":"accepted","taskId":...}` 
 
 ### Web portal (visibility)
 
-Build the web bundle once (`python build.py web`, needs node), then `docker compose ... up --build` also starts the **Maintainer Portal** at <http://localhost:8081>: the same web app as on AWS, with sessions, full transcripts (model text, tool calls and results), live streaming and the chat. A `portal` container serves the built bundle and runs the dashboard API's `route()` against kumo, and talks to the agent over HTTP.
+Build the web bundle once (`python build.py web`, needs node), then `docker compose ... up --build` also starts the **Maintainer Portal** at <http://localhost:8081>: the same web app as on AWS, with sessions, full transcripts (model text, tool calls and results), live streaming and the chat. A `portal` container serves the built bundle and runs the dashboard API's `route()` against FerretDB, and talks to the agent over HTTP.
 
 There is no sign-in. The portal holds the runtime token, so it is published on loopback (`127.0.0.1:8081`) only; do not expose it. The Schedules tab works (see Scheduler below); the Issues/PRs/Today tabs need a GitHub token (Settings). Set `STRANDLY_PORTAL_GITHUB_ORGS`, `STRANDLY_PORTAL_AGENT_LOGIN` and `STRANDLY_PORTAL_MAINTAINERS_ORG`/`_TEAM` in `.env` to scope them.
 
-The local stack reaches kumo (one small Go binary serving the DynamoDB and S3 APIs, MIT licence, about 12 MiB, state persisted in the `kumo-data` volume) through the standard `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` overrides, so no AWS account is involved and the code path is the one that runs on AWS.
+The local stack keeps documents in **FerretDB** (Apache 2.0, Go; the MongoDB wire protocol over Postgres with Microsoft's MIT-licensed DocumentDB extension) and sessions in **SeaweedFS** (Apache 2.0, Go; S3 API), both persisted in named volumes (`postgres-data`, `s3-data`) and about 250 MiB together with Postgres. Select the document backend with `STRANDLY_TABLE_BACKEND=mongo` and `STRANDLY_MONGO_URI` (`STRANDLY_MONGO_DATABASE`, default `strandly`); the same adapter should work with Cosmos DB for MongoDB vCore and Amazon DocumentDB, which speak the same protocol (not tested). FerretDB does not roll back multi-document transactions, so the scheduler writes a job with a conditional write first and its revision second; a crash between the two can leave a gap in the revision history but never fires a job twice. The S3 side uses the standard `AWS_ENDPOINT_URL_S3` override, so no AWS account is involved.
 
 ### Scheduler
 

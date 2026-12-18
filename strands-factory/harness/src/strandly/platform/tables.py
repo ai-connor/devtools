@@ -13,6 +13,12 @@ Call sites that use boto3's resource-style ``Table`` (``put_item`` / ``get_item`
   ``STRANDLY_COSMOS_KEY`` when set, else ``azure.identity.DefaultAzureCredential``. Containers must
   exist (``STRANDLY_COSMOS_CREATE_CONTAINERS=1`` creates them, which needs a key).
 
+* ``STRANDLY_TABLE_BACKEND=mongo`` (``local`` or ``azure``): any MongoDB-wire-protocol server, e.g.
+  FerretDB on Postgres+DocumentDB locally, Cosmos DB for MongoDB vCore, or Amazon DocumentDB
+  (``STRANDLY_MONGO_URI`` required, ``STRANDLY_MONGO_DATABASE`` default ``strandly``). One collection
+  per table, documents ``{_id, pk, sk, item, v}``; needs the ``mongo`` extra (``pymongo``). No
+  multi-document transactions are used.
+
 The non-AWS tables evaluate the expression subset in :mod:`strandly.platform.dynexpr` and need the
 table's key schema, which DynamoDB itself would supply: pass ``key=`` as a role name from
 :data:`ROLES` (``"run_ledger"``, ``"work_product"``, ...) or a :class:`TableSpec`.
@@ -31,6 +37,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 from urllib.parse import quote
@@ -54,6 +61,9 @@ COSMOS_DATABASE_ENV = "STRANDLY_COSMOS_DATABASE"
 COSMOS_KEY_ENV = "STRANDLY_COSMOS_KEY"
 COSMOS_CREATE_ENV = "STRANDLY_COSMOS_CREATE_CONTAINERS"
 DEFAULT_COSMOS_DATABASE = "strandly"
+MONGO_URI_ENV = "STRANDLY_MONGO_URI"
+MONGO_DATABASE_ENV = "STRANDLY_MONGO_DATABASE"
+DEFAULT_MONGO_DATABASE = "strandly"
 PARTITION_PATH = "/pk"
 
 
@@ -381,6 +391,86 @@ class _CosmosStore(_Store):
         return self._query("SELECT * FROM c", [], None)
 
 
+class _MongoStore(_Store):
+    """One MongoDB-protocol collection; doc ``{"_id", "pk", "sk", "item", "v", ["expireAt"]}``.
+
+    The item lives under ``item`` so its attributes never collide with Mongo's. ``_id`` joins the
+    percent-encoded hash and range keys. ``v`` is a per-document version bumped by every write: it is
+    the optimistic token (``put``/``delete`` filter on it, so a stale writer matches nothing and
+    raises :class:`_Conflict`). No transactions: every write touches exactly one document.
+    """
+
+    def __init__(self, collection: Any):
+        self._c = collection
+
+    @staticmethod
+    def _id(pk: str, sk: str) -> str:
+        return f"{quote(pk, safe='')}|{quote(sk, safe='')}"
+
+    @staticmethod
+    def _fields(pk: str, sk: str, item: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """``($set, $unset)`` for one write."""
+        fields: dict[str, Any] = {"pk": pk, "sk": sk, "item": encode(item)}
+        expiry = item.get("ttl")
+        if isinstance(expiry, Decimal) and not isinstance(expiry, bool):
+            fields["expireAt"] = datetime.fromtimestamp(int(expiry), tz=timezone.utc)
+            return fields, {}
+        return fields, {"expireAt": ""}
+
+    def get(self, pk: str, sk: str) -> tuple[dict[str, Any] | None, Any]:
+        doc = self._c.find_one({"_id": self._id(pk, sk)})
+        if doc is None:
+            return None, None
+        return decode(doc["item"]), doc.get("v", 0)
+
+    def _write(self, pk: str, sk: str, item: dict[str, Any], flt: dict[str, Any], upsert: bool) -> Any:
+        fields, unset = self._fields(pk, sk, item)
+        update: dict[str, Any] = {"$set": fields, "$inc": {"v": 1}}
+        if unset:
+            update["$unset"] = unset
+        return self._c.update_one(flt, update, upsert=upsert)
+
+    def upsert(self, pk: str, sk: str, item: dict[str, Any]) -> None:
+        self._write(pk, sk, item, {"_id": self._id(pk, sk)}, True)
+
+    def put(self, pk: str, sk: str, item: dict[str, Any], token: Any) -> None:
+        _id = self._id(pk, sk)
+        if token is None:
+            fields, _ = self._fields(pk, sk, item)
+            try:
+                self._c.insert_one({"_id": _id, "v": 1, **fields})
+            except Exception as e:  # noqa: BLE001 - only a duplicate key means "someone created it"
+                if type(e).__name__ == "DuplicateKeyError":
+                    raise _Conflict from e
+                raise
+            return
+        if self._write(pk, sk, item, {"_id": _id, "v": token}, False).matched_count == 0:
+            raise _Conflict
+
+    def delete(self, pk: str, sk: str, token: Any) -> None:
+        flt: dict[str, Any] = {"_id": self._id(pk, sk)}
+        if token is not None:
+            flt["v"] = token
+        if self._c.delete_one(flt).deleted_count == 0 and token is not None:
+            raise _Conflict
+
+    def _docs(self, flt: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        for doc in self._c.find(flt):
+            yield decode(doc["item"])
+
+    def partition(self, pk: str) -> Iterator[dict[str, Any]]:
+        return self._docs({"pk": pk})
+
+    def with_attr(self, attr: str, value: Any) -> Iterator[dict[str, Any]]:
+        if attr.replace("_", "a").isalnum() and isinstance(value, (str, Decimal)) \
+                and not isinstance(value, bool):
+            return self._docs({f"item.{attr}": encode(value)})
+        return self.everything()
+
+    def everything(self) -> Iterator[dict[str, Any]]:
+        return self._docs({})
+
+
 # ---- the Table ---------------------------------------------------------------------------
 
 _IGNORED = {"ConsistentRead", "ReturnConsumedCapacity", "ReturnItemCollectionMetrics",
@@ -669,12 +759,13 @@ _COSMOS_CLIENTS: dict[tuple[str, bool], Any] = {}
 def _table_backend(plat: str, env: Mapping[str, str]) -> str:
     if plat == AWS:
         return "dynamodb"
-    if plat == AZURE:
-        return "cosmos"
     explicit = (env.get(BACKEND_ENV) or "").strip().lower()
+    if plat == AZURE:
+        # Cosmos DB for NoSQL by default; Cosmos DB for MongoDB vCore is selectable.
+        return "mongo" if explicit == "mongo" else "cosmos"
     if explicit:
-        if explicit not in ("sqlite", "dynamodb"):
-            raise ValueError(f"{BACKEND_ENV}={explicit!r}: expected sqlite or dynamodb")
+        if explicit not in ("sqlite", "dynamodb", "mongo"):
+            raise ValueError(f"{BACKEND_ENV}={explicit!r}: expected sqlite, dynamodb or mongo")
         return explicit
     return "dynamodb" if env.get("AWS_ENDPOINT_URL_DYNAMODB") or env.get("AWS_ENDPOINT_URL") else "sqlite"
 
@@ -706,6 +797,32 @@ def _cosmos_container(name: str, env: Mapping[str, str]) -> Any:
     return client.get_database_client(database_name).get_container_client(name)
 
 
+_MONGO_CLIENTS: dict[str, Any] = {}
+_MONGO_INDEXED: set[tuple[str, str, str]] = set()
+
+
+def _mongo_collection(name: str, env: Mapping[str, str]) -> Any:
+    uri = env.get(MONGO_URI_ENV)
+    if not uri:
+        raise RuntimeError(f"{MONGO_URI_ENV} is required for {BACKEND_ENV}=mongo")
+    try:
+        from pymongo import MongoClient
+    except ImportError as e:
+        raise RuntimeError("the mongo backend needs the 'mongo' extra: pip install 'strands-factory[mongo]'") from e
+    if uri not in _MONGO_CLIENTS:
+        _MONGO_CLIENTS[uri] = MongoClient(uri, tz_aware=True)
+    database = env.get(MONGO_DATABASE_ENV) or DEFAULT_MONGO_DATABASE
+    collection = _MONGO_CLIENTS[uri][database][name]
+    marker = (uri, database, name)
+    if marker not in _MONGO_INDEXED:  # idempotent; once per process
+        collection.create_index("pk")
+        collection.create_index("sk")
+        with contextlib.suppress(Exception):  # TTL indexes: absent on some servers; items just linger
+            collection.create_index("expireAt", expireAfterSeconds=0)
+        _MONGO_INDEXED.add(marker)
+    return collection
+
+
 def _open_document_table(name: str, key: str | TableSpec | None,
                          env: Mapping[str, str] | None, config: Any = None) -> DocumentTable:
     environ = env if env is not None else os.environ
@@ -714,6 +831,8 @@ def _open_document_table(name: str, key: str | TableSpec | None,
     backend = _table_backend(plat, environ)
     if backend == "cosmos":
         return DocumentTable(name, spec, _CosmosStore(_cosmos_container(name, environ)))
+    if backend == "mongo":
+        return DocumentTable(name, spec, _MongoStore(_mongo_collection(name, environ)))
     if backend == "sqlite":
         path = environ.get(SQLITE_PATH_ENV) or DEFAULT_SQLITE_PATH
         return DocumentTable(name, spec, _SqliteStore(path, name))

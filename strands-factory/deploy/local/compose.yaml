@@ -1,11 +1,11 @@
-# Strands Factory on your machine: the agent runtime, a command sandbox, kumo (DynamoDB and S3 APIs).
+# Strands Factory on your machine: the agent runtime, a command sandbox, FerretDB (Mongo API on Postgres) and SeaweedFS (S3 API).
 #
 #   cp deploy/local/env.example deploy/local/.env     # add a model key and tokens
 #   docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
 #   curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
 #        -d '{"prompt":"hello","sessionId":"demo-0001","mode":"stream"}' http://localhost:8080/invocations
 #
-# State lives in the kumo-data and sandbox-workspace volumes. `docker compose down -v` erases it.
+# State lives in the postgres-data, s3-data and sandbox-workspace volumes. `docker compose down -v` erases it.
 name: strandly
 
 x-aws-local: &aws-local
@@ -13,16 +13,33 @@ x-aws-local: &aws-local
   AWS_DEFAULT_REGION: us-east-1
   AWS_ACCESS_KEY_ID: local
   AWS_SECRET_ACCESS_KEY: local
-  AWS_ENDPOINT_URL_DYNAMODB: http://kumo:4566
-  AWS_ENDPOINT_URL_S3: http://kumo:4566
+  AWS_ENDPOINT_URL_S3: http://s3:8333
+  STRANDLY_TABLE_BACKEND: mongo
+  STRANDLY_MONGO_URI: mongodb://strandly:strandly@ferretdb:27017/?authMechanism=SCRAM-SHA-256
 
 services:
-  # One small Go binary serves both the DynamoDB and S3 APIs (kumo, MIT). State persists in the
-  # kumo-data volume, so tables, sessions and schedules survive a restart.
-  kumo:
-    image: ghcr.io/sivchari/kumo:0.35.0  # pinned; `latest` was 0.35.0 on 2026-12-18
-    environment: {KUMO_DATA_DIR: /data}
-    volumes: ["kumo-data:/data"]
+  # Documents: FerretDB (Apache 2.0, Go) speaks the MongoDB wire protocol on top of Postgres with
+  # Microsoft's DocumentDB extension (MIT). The agent and portal use the Mongo API (pymongo).
+  postgres:
+    image: ghcr.io/ferretdb/postgres-documentdb:17-0.107.0-ferretdb-2.7.0
+    environment: {POSTGRES_USER: strandly, POSTGRES_PASSWORD: strandly, POSTGRES_DB: postgres}
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U strandly -d postgres"]
+      interval: 5s
+      retries: 30
+
+  ferretdb:
+    image: ghcr.io/ferretdb/ferretdb:2.7.0
+    environment: {FERRETDB_POSTGRESQL_URL: "postgres://strandly:strandly@postgres:5432/postgres"}
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  # Session store: SeaweedFS (Apache 2.0, Go) with its S3 gateway; no credentials are enforced here.
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: ["server", "-s3", "-s3.port=8333", "-dir=/data", "-master.volumeSizeLimitMB=256", "-ip.bind=0.0.0.0"]
+    volumes: ["s3-data:/data"]
 
   init:
     image: docker.io/library/python:3.13-slim-bookworm
@@ -32,7 +49,8 @@ services:
       STRANDLY_SESSION_BUCKET: strandly-sessions
     volumes: ["./init_local.py:/init_local.py:ro"]
     depends_on:
-      kumo: {condition: service_started}
+      ferretdb: {condition: service_started}
+      s3: {condition: service_started}
     restart: "no"
 
   sandbox-base:
@@ -133,5 +151,6 @@ services:
       agent: {condition: service_healthy}
 
 volumes:
-  kumo-data:
+  postgres-data:
+  s3-data:
   sandbox-workspace:

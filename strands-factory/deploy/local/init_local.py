@@ -1,4 +1,4 @@
-"""Create the kumo tables and the S3 bucket the local stack needs (idempotent).
+"""Create the DynamoDB tables (if used) and the S3 bucket the local stack needs (idempotent).
 
 Keys and index names mirror ``infra/stacks/data_stack.py``; ``tests/platform/test_local_schema.py``
 keeps the two in step.
@@ -78,9 +78,11 @@ def ensure_bucket(client, bucket: str) -> None:
 
 def main() -> int:
     region = os.environ.get("AWS_REGION", "us-east-1")
-    created = ensure_tables(boto3.client("dynamodb", region_name=region))
+    # Document tables live in FerretDB (collections and indexes are created on first use); only the
+    # DynamoDB backend needs its tables made here.
+    created = [] if os.environ.get("STRANDLY_TABLE_BACKEND") == "mongo" else ensure_tables(boto3.client("dynamodb", region_name=region))
     ensure_bucket(boto3.client("s3", region_name=region), os.environ.get("STRANDLY_SESSION_BUCKET", "strandly-sessions"))
-    print("tables created:", ", ".join(created) or "none (already present)")
+    print("tables created:", ", ".join(created) or "none (already present or not needed)")
     return 0
 
 

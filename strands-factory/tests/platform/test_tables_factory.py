@@ -94,7 +94,7 @@ def test_default_sqlite_path(tmp_path, monkeypatch):
 
 def test_bad_backend_and_platform_raise(env):
     with pytest.raises(ValueError, match="STRANDLY_TABLE_BACKEND"):
-        open_table("t", key="run_ledger", env={**env, "STRANDLY_TABLE_BACKEND": "mongo"})
+        open_table("t", key="run_ledger", env={**env, "STRANDLY_TABLE_BACKEND": "oracle"})
     with pytest.raises(ValueError, match="STRANDLY_PLATFORM"):
         open_table("t", key="run_ledger", env={"STRANDLY_PLATFORM": "gcp"})
 

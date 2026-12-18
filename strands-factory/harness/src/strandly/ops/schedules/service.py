@@ -353,7 +353,12 @@ class ScheduleSettings:
 
 def _open_store(settings: ScheduleSettings) -> Any:
     """The jobs store off AWS: the DynamoDB client (DynamoDB Local through the standard endpoint
-    override) on ``local``, Cosmos DB on ``azure``."""
+    override) on ``local``, Cosmos DB on ``azure``, any MongoDB-protocol server with
+    ``STRANDLY_TABLE_BACKEND=mongo``."""
+    if (os.environ.get("STRANDLY_TABLE_BACKEND") or "").strip().lower() == "mongo" and settings.platform != AWS:
+        from strandly.platform.jobstore_mongo import open_job_store as open_mongo_job_store
+
+        return open_mongo_job_store(settings.table)
     if settings.platform == AZURE:
         from strandly.platform.jobstore_cosmos import open_job_store
 

@@ -1,4 +1,4 @@
-"""Table behaviour shared by every non-AWS backend: SQLite and Cosmos (against an in-memory fake)."""
+"""Table behaviour shared by every non-AWS backend: SQLite, Cosmos and Mongo (against in-memory fakes)."""
 
 from __future__ import annotations
 
@@ -7,22 +7,33 @@ from decimal import Decimal
 import pytest
 from boto3.dynamodb.conditions import Attr, Key
 from fake_cosmos import FakeContainer
+from fake_mongo import FakeCollection
 
-from strandly.platform.tables import DocumentTable, Index, TableSpec, _CosmosStore, _SqliteStore
+from strandly.platform.tables import (
+    DocumentTable,
+    Index,
+    TableSpec,
+    _CosmosStore,
+    _MongoStore,
+    _SqliteStore,
+)
 
 D = Decimal
 SPEC = TableSpec("task_id", indexes=(Index("recent", "gsi_pk", "started_at"),))
 COMPOSITE = TableSpec("id", "sk")
 
 
-@pytest.fixture(params=["sqlite", "cosmos"])
+@pytest.fixture(params=["sqlite", "cosmos", "mongo"])
 def make(request, tmp_path):
     """``make(name, spec)`` -> a table on the parametrised backend."""
     containers: dict[str, FakeContainer] = {}  # one container per table, as in Cosmos
+    collections: dict[str, FakeCollection] = {}
 
     def build(spec: TableSpec = SPEC, name: str = "t") -> DocumentTable:
         if request.param == "sqlite":
             return DocumentTable(name, spec, _SqliteStore(str(tmp_path / "t.db"), name))
+        if request.param == "mongo":
+            return DocumentTable(name, spec, _MongoStore(collections.setdefault(name, FakeCollection())))
         return DocumentTable(name, spec, _CosmosStore(containers.setdefault(name, FakeContainer())))
 
     build.backend = request.param
