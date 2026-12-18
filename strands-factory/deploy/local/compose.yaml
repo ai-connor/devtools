@@ -20,7 +20,7 @@ services:
   # One small Go binary serves both the DynamoDB and S3 APIs (kumo, MIT). State persists in the
   # kumo-data volume, so tables, sessions and schedules survive a restart.
   kumo:
-    image: ghcr.io/sivchari/kumo:latest
+    image: ghcr.io/sivchari/kumo:0.35.0  # pinned; `latest` was 0.35.0 on 2026-12-18
     environment: {KUMO_DATA_DIR: /data}
     volumes: ["kumo-data:/data"]
 
