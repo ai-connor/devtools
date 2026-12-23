@@ -1,8 +1,9 @@
-"""Sandbox selection: the sandbox AgentCore Runtime (``STRANDLY_SANDBOX_RUNTIME_ARN``), or, for
-local development only, a named Docker container (``STRANDLY_LOCAL_DOCKER_CONTAINER``).
+"""Sandbox selection: the sandbox AgentCore Runtime (``STRANDLY_SANDBOX_RUNTIME_ARN``); on platforms
+without AgentCore (local, Azure), the HTTP sandbox server (``STRANDLY_SANDBOX_URL``); or, for local
+development only, a named Docker container (``STRANDLY_LOCAL_DOCKER_CONTAINER``).
 
 One instance is injected into every file and exec tool, so all execution shares one isolation
-boundary. There is still no fallback to the agent's own process: with neither setting, building a
+boundary. There is still no fallback to the agent's own process: with none of these set, building a
 sandbox fails closed. The Docker option must be chosen explicitly, and the runtime ARN wins when both
 are set.
 """
@@ -15,8 +16,10 @@ from typing import TYPE_CHECKING, Any
 
 from strandly.core.config import (
     SANDBOX_CAPACITY_PROVIDER_ID,
+    SANDBOX_TOKEN,
     SANDBOX_TTL_ROLE_ARN,
     SANDBOX_TTL_SCHEDULE_GROUP,
+    SANDBOX_URL,
     Config,
 )
 from strandly.core.constants import (
@@ -148,6 +151,25 @@ def build_sandbox(config: Config, ctx: RuntimeContext | None = None) -> Sandbox:
             # once, past the longest possible run).
             ttl=_session_ttl(config),
         )
+    if config.sandbox_url:
+        from strandly.sandbox.http import HttpSandbox
+
+        token = config.get(SANDBOX_TOKEN)
+        if not token:
+            raise SandboxNotConfiguredError(
+                f"{SANDBOX_URL} is set but {SANDBOX_TOKEN} is not: the sandbox server refuses "
+                "unauthenticated commands. Set the token on both the agent and the sandbox."
+            )
+        return HttpSandbox(
+            url=config.sandbox_url,
+            token=token,
+            session_key=(ctx.session_key or ctx.session_id) if ctx else None,
+            # Same sandbox-only, Contents-scoped credential as the runtime branch above.
+            github_token=config.sandbox_git_token,
+            git_author_name=config.get("STRANDLY_GIT_AUTHOR_NAME") or "Strandly",
+            git_author_email=config.get("STRANDLY_GIT_AUTHOR_EMAIL") or "strandly@localhost",
+            # No TTL here: the sandbox server reaps idle sessions itself.
+        )
     container = config.get(LOCAL_DOCKER_CONTAINER_ENV)
     if container:
         # Local development only. The container is a separate isolation boundary from the agent's
@@ -162,12 +184,12 @@ def build_sandbox(config: Config, ctx: RuntimeContext | None = None) -> Sandbox:
         )
         return DockerSandbox(container, working_dir=config.get(LOCAL_DOCKER_WORKDIR_ENV) or "/work")
     raise SandboxNotConfiguredError(
-        f"{AGENTCORE_SANDBOX_RUNTIME_ENV} is not set: refusing to execute the model's shell "
-        "commands inside the agent's own container, beside its secrets. Set it to the sandbox "
-        "runtime's ARN (the Sandbox stack's SandboxRuntimeArn output) and redeploy, or, for local "
-        f"development, set {LOCAL_DOCKER_CONTAINER_ENV} to a running Docker container."
+        f"None of {AGENTCORE_SANDBOX_RUNTIME_ENV}, {SANDBOX_URL} or {LOCAL_DOCKER_CONTAINER_ENV} is "
+        "set: refusing to execute the model's shell commands inside the agent's own container, beside "
+        "its secrets. Set the first to the sandbox runtime's ARN (the Sandbox stack's SandboxRuntimeArn "
+        "output), or the second (with STRANDLY_SANDBOX_TOKEN) to the HTTP sandbox server's URL, and "
+        "redeploy; for local development only, set the third to a running Docker container."
     )
-
 
 
 # Build-time code (the skills loader, the environment block) asks these instead of touching the

@@ -23,6 +23,7 @@ from strandly.core.constants import (
     SESSION_STORE_SESSION_PREFIX,
 )
 from strandly.ops import metrics
+from strandly.platform import AZURE, platform_name
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,12 @@ def _s3_storage(bucket: str, profile: str | None, region: str | None) -> Any:
 
 
 def deployed_runtime_marker() -> str | None:
-    """The env var proving this process is a deployed AgentCore Runtime, if any (else local)."""
+    """The env var proving this process is a deployed runtime, if any (else local).
+
+    An Azure Container App has no AgentCore marker; ``STRANDLY_PLATFORM=azure`` is its marker.
+    """
+    if os.environ.get("STRANDLY_PLATFORM", "").strip().lower() == AZURE:
+        return "STRANDLY_PLATFORM=azure"
     return next((name for name in AGENTCORE_RUNTIME_MARKERS if os.environ.get(name)), None)
 
 
@@ -163,6 +169,12 @@ def build_storage(config: Config) -> FailClosedStorage:
     microVM's disk vanishes at the next cold start while the dashboard reads an empty bucket.
     """
     bucket = config.session_bucket
+    if bucket and platform_name(config.values) == AZURE:
+        from strandly.platform.blob import AzureBlobStorage
+
+        return FailClosedStorage(
+            AzureBlobStorage(bucket, values=config.values), backend=f"azure-blob://{bucket}"
+        )
     if bucket:
         inner = _s3_storage(bucket, config.get("AWS_PROFILE"), config.aws_region)
         return FailClosedStorage(inner, backend=f"s3://{bucket}")
@@ -192,6 +204,10 @@ def build_reader(config: Config) -> Any:
     from strandly.core.session_store_reader import SessionStoreReader
 
     bucket = config.session_bucket
+    if bucket and platform_name(config.values) == AZURE:
+        from strandly.platform.blob import AzureBlobStorage
+
+        return SessionStoreReader(blob=AzureBlobStorage(bucket, values=config.values))
     if bucket:
         return SessionStoreReader(bucket, boto_session=config.boto_session())
     return SessionStoreReader(local_dir=this.LOCAL_SESSION_STORE_DIR)

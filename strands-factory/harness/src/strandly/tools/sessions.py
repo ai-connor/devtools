@@ -106,6 +106,19 @@ def message_budget(ctx: RuntimeContext) -> int:
 
 def remote_invoker(settings: ScheduleSettings) -> Callable[[dict[str, Any]], RunOutcome]:
     """Call the invoker Lambda with the runtime's role (one attempt, never retried)."""
+    if settings.platform != "aws":
+        # No invoker Lambda off AWS: validate and launch in this process (the Lambda's own handler).
+        from strandly.core.config import Config
+        from strandly.ops.schedules.messages import handle
+
+        def in_process(event: dict[str, Any]) -> RunOutcome:
+            out = handle(event, Config.load)["outcome"]
+            return RunOutcome(
+                str(out["status"]), str(out.get("session_id") or ""), task_id=out.get("task_id"),
+                detail=out.get("detail"),
+            )
+
+        return in_process
     import boto3
     from botocore.config import Config as BotoConfig
 
@@ -143,7 +156,13 @@ def build_sessions_tool(
 
     @cache
     def resource() -> Any:
-        return session().resource("dynamodb")
+        from strandly.platform import is_aws
+        from strandly.platform.tables import open_resource
+
+        if is_aws():
+            return session().resource("dynamodb")
+        table = config.run_ledger_table or ""
+        return open_resource({table: "run_ledger"}, region=config.aws_region)
 
     return make_sessions_tool(
         lambda: resource().Table(config.run_ledger_table or ""),

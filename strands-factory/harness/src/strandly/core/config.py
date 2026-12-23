@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 
 # Env/secret keys (one place).
 SECRETS_ARN = "STRANDLY_SECRETS_ARN"
+# Azure: the Key Vault (``https://<name>.vault.azure.net``) and the name of the secret holding the same
+# JSON object a Secrets Manager config secret holds (default ``strandly-config``). Replaces SECRETS_ARN.
+KEY_VAULT_URL = "STRANDLY_KEY_VAULT_URL"
+KEY_VAULT_SECRET = "STRANDLY_KEY_VAULT_SECRET"
 GITHUB_TOKEN = "STRANDLY_GITHUB_TOKEN"
 # The SANDBOX's own git credential — deliberately separate from GITHUB_TOKEN. Scoped to `Contents`
 # only (no Issues / Pull requests), so a credential read out of the sandbox cannot speak as the agent
@@ -31,6 +35,11 @@ SANDBOX_GIT_TOKEN = "STRANDLY_SANDBOX_GIT_TOKEN"
 # to build (sandbox/select.py). Never the agent's own runtime ARN: the
 # whole point is that the box the model can run code in is not the box holding the credentials.
 SANDBOX_RUNTIME_ARN = "STRANDLY_SANDBOX_RUNTIME_ARN"
+# The platform-neutral HTTP sandbox (sandbox/http_server.py, sandbox/http.py) used by the `local` and
+# `azure` platforms, which have no AgentCore. URL set => HttpSandbox; the bearer token authenticates
+# to it. Checked after the runtime ARN, before the fail-closed error (sandbox/select.py).
+SANDBOX_URL = "STRANDLY_SANDBOX_URL"
+SANDBOX_TOKEN = "STRANDLY_SANDBOX_TOKEN"
 # Optional endpoint qualifier on the sandbox runtime ("DEFAULT", or a pinned version). Unset lets
 # the service resolve its default endpoint, which is what you want unless you are staging an image.
 SANDBOX_RUNTIME_QUALIFIER = "STRANDLY_SANDBOX_RUNTIME_QUALIFIER"
@@ -294,7 +303,10 @@ class Config:
             merged.update(Profile.load(base["STRANDLY_PROFILE"]).runtime_values())
         arn = base.get(SECRETS_ARN, merged.get(SECRETS_ARN))
         region = base.get(AWS_REGION, merged.get(AWS_REGION))
-        if arn:
+        vault = base.get(KEY_VAULT_URL, merged.get(KEY_VAULT_URL))
+        if vault:
+            merged.update(_load_key_vault(vault, base.get(KEY_VAULT_SECRET, merged.get(KEY_VAULT_SECRET))))
+        elif arn:
             merged.update(_load_secret(arn, region))
         else:
             merged.update(_load_dotenv(Path(".env")))
@@ -383,6 +395,11 @@ class Config:
         if not self.slack_enabled or not home_channel_enabled(self.get(SLACK_HOME_CHANNEL_ENABLED)):
             return None
         return slack_channel_id(self.get(SLACK_HOME_CHANNEL))
+
+    @property
+    def sandbox_url(self) -> str | None:
+        """Base URL of the HTTP sandbox server (``local``/``azure`` platforms), or ``None``."""
+        return self.get(SANDBOX_URL)
 
     @property
     def sandbox_runtime_arn(self) -> str | None:
@@ -638,6 +655,18 @@ def _load_secret(arn: str, region: str | None) -> dict[str, str]:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError(f"secret {arn} must be a JSON object")
+    return {str(k): str(v) for k, v in data.items()}
+
+
+def _load_key_vault(vault_url: str, secret_name: str | None) -> dict[str, str]:
+    """Fetch the config secret (a JSON object) from Azure Key Vault with the default credential."""
+    from azure.identity import DefaultAzureCredential
+    from azure.keyvault.secrets import SecretClient
+
+    client = SecretClient(vault_url=vault_url, credential=DefaultAzureCredential())
+    data = json.loads(client.get_secret(secret_name or "strandly-config").value or "{}")
+    if not isinstance(data, dict):
+        raise ValueError(f"Key Vault secret {secret_name or 'strandly-config'} must be a JSON object")
     return {str(k): str(v) for k, v in data.items()}
 
 

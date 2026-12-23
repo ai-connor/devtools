@@ -1,0 +1,156 @@
+# Strands Factory on your machine: the agent runtime, a command sandbox, FerretDB (Mongo API on Postgres) and SeaweedFS (S3 API).
+#
+#   cp deploy/local/env.example deploy/local/.env     # add a model key and tokens
+#   docker compose -f deploy/local/compose.yaml --env-file deploy/local/.env up --build
+#   curl -N -H "Authorization: Bearer $STRANDLY_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
+#        -d '{"prompt":"hello","sessionId":"demo-0001","mode":"stream"}' http://localhost:8080/invocations
+#
+# State lives in the postgres-data, s3-data and sandbox-workspace volumes. `docker compose down -v` erases it.
+name: strandly
+
+x-aws-local: &aws-local
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_ENDPOINT_URL_S3: http://s3:8333
+  STRANDLY_TABLE_BACKEND: mongo
+  STRANDLY_MONGO_URI: mongodb://strandly:strandly@ferretdb:27017/?authMechanism=SCRAM-SHA-256
+
+services:
+  # Documents: FerretDB (Apache 2.0, Go) speaks the MongoDB wire protocol on top of Postgres with
+  # Microsoft's DocumentDB extension (MIT). The agent and portal use the Mongo API (pymongo).
+  postgres:
+    image: ghcr.io/ferretdb/postgres-documentdb:17-0.107.0-ferretdb-2.7.0
+    environment: {POSTGRES_USER: strandly, POSTGRES_PASSWORD: strandly, POSTGRES_DB: postgres}
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U strandly -d postgres"]
+      interval: 5s
+      retries: 30
+
+  ferretdb:
+    image: ghcr.io/ferretdb/ferretdb:2.7.0
+    environment: {FERRETDB_POSTGRESQL_URL: "postgres://strandly:strandly@postgres:5432/postgres"}
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  # Session store: SeaweedFS (Apache 2.0, Go) with its S3 gateway; no credentials are enforced here.
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: ["server", "-s3", "-s3.port=8333", "-dir=/data", "-master.volumeSizeLimitMB=256", "-ip.bind=0.0.0.0"]
+    volumes: ["s3-data:/data"]
+
+  init:
+    image: docker.io/library/python:3.13-slim-bookworm
+    command: ["sh", "-c", "pip install -q boto3 && python /init_local.py"]
+    environment:
+      <<: *aws-local
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+    volumes: ["./init_local.py:/init_local.py:ro"]
+    depends_on:
+      ferretdb: {condition: service_started}
+      s3: {condition: service_started}
+    restart: "no"
+
+  sandbox-base:
+    build:
+      context: ../../sandbox
+      dockerfile: Dockerfile.sandbox-lite
+    image: strandly-sandbox-lite
+    profiles: [build-only]
+
+  sandbox:
+    build:
+      context: ../../sandbox
+      dockerfile: Dockerfile.sandbox-http
+      args: {SANDBOX_BASE_IMAGE: base}
+      additional_contexts: {base: "service:sandbox-base"}
+    environment:
+      STRANDLY_SANDBOX_TOKEN: ${STRANDLY_SANDBOX_TOKEN:?set STRANDLY_SANDBOX_TOKEN in deploy/local/.env}
+    volumes: ["sandbox-workspace:/mnt/workspace"]
+    # The sandbox runs the model's commands and has open egress (git clone, pip, npm). It holds no
+    # agent secret.
+
+  agent:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+      STRANDLY_RUN_LEDGER_TABLE: strandly-run-ledger
+      STRANDLY_WORK_PRODUCT_TABLE: strandly-work-products
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_RUNTIME_ARN: http://agent:8080  # the agent's own URL: scheduled runs and run_now launch through it
+      STRANDLY_SANDBOX_URL: http://sandbox:8080
+      STRANDLY_SANDBOX_TOKEN: ${STRANDLY_SANDBOX_TOKEN}
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+      STRANDLY_MODEL: ${STRANDLY_MODEL:-anthropic/claude-sonnet-5-5}
+      # Model keys and OPENAI_BASE_URL reach the agent through env_file; passing them here as empty
+      # strings would override an unset default (an empty OPENAI_BASE_URL is not "unset").
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+      sandbox: {condition: service_started}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+  # The Maintainer Portal: the built web app and the dashboard API on one port, for visibility into
+  # sessions, transcripts, tool calls and the chat. Build the web bundle once first:
+  #   (cd strands-factory && python build.py web)
+  # No sign-in: it holds the runtime token, so it is published on loopback only.
+  portal:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: strandly-portal
+    command: ["python", "/app/dashboard/api/local_server.py"]
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      RUN_LEDGER_TABLE: strandly-run-ledger
+      STRANDLY_RUN_LEDGER_TABLE: strandly-run-ledger  # the schedules API reads past runs from it
+      STRANDLY_WORK_PRODUCT_TABLE: strandly-work-products
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_SESSION_BUCKET: strandly-sessions
+      STRANDLY_RUNTIME_ARN: http://agent:8080
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+      PORTAL_DIST: /portal
+      PORT: "8081"
+    volumes: ["../../dashboard/web-next/dist:/portal:ro"]
+    ports: ["127.0.0.1:8081:8081"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8081/config.json || exit 1"]
+      interval: 15s
+      start_period: 20s
+    depends_on:
+      init: {condition: service_completed_successfully}
+      agent: {condition: service_healthy}
+
+  # The scheduler: fires the scheduled jobs that are due (the local stand-in for EventBridge Scheduler;
+  # see ops/schedules/tick.py). Jobs are created from the portal's Schedules tab or by the agent.
+  scheduler:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: strandly-portal
+    command: ["python", "-m", "strandly.ops.schedules.tick", "--interval", "30"]
+    healthcheck: {disable: true}  # no HTTP port; the image's /ping check is for the agent
+    env_file: [{path: .env, required: false}]
+    environment:
+      <<: *aws-local
+      STRANDLY_PLATFORM: local
+      STRANDLY_SCHEDULES_TABLE: strandly-schedules
+      STRANDLY_RUNTIME_ARN: http://agent:8080
+      STRANDLY_RUNTIME_TOKEN: ${STRANDLY_RUNTIME_TOKEN:?set STRANDLY_RUNTIME_TOKEN in deploy/local/.env}
+    depends_on:
+      init: {condition: service_completed_successfully}
+      agent: {condition: service_healthy}
+
+volumes:
+  postgres-data:
+  s3-data:
+  sandbox-workspace:

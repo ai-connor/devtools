@@ -1530,6 +1530,10 @@ def build_app(source: Config | Callable[[], Config], *, model: Any | None = None
     # LAST middleware added = outermost (Starlette inserts at the front), so the reseed runs before
     # OpenTelemetry's server span is opened and before the first-request config load. Keep it the
     # final add_middleware call in this function (tests/unit/serve/test_snapshot_safety.py).
+    from strandly.platform import platform_name
+    from strandly.platform.auth import install as install_runtime_auth
+
+    install_runtime_auth(app, platform_name())  # before the reseed: the reseed stays outermost
     app.add_middleware(ReseedRandomnessMiddleware)
     return app
 

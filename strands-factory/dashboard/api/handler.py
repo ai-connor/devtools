@@ -466,11 +466,15 @@ class RuntimeInvoker:
 
     def client(self) -> Any:
         if self._client is None:
+            if self._runtime_arn.startswith(("http://", "https://")):
+                return None
             self._client = self._make_client(launch=False)
         return self._client
 
     def launch_client(self) -> Any:
         if self._launch_client is None:
+            if self._runtime_arn.startswith(("http://", "https://")):
+                return None
             self._launch_client = self._make_client(launch=True)
         return self._launch_client
 
@@ -500,6 +504,19 @@ class RuntimeInvoker:
             raise
 
     def _invoke_with(self, client: Any, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from strandly.ops.runtime_client import _http_request, is_http_runtime
+
+        if client is None and is_http_runtime(self._runtime_arn):
+            # A container runtime (Docker Compose, Azure): the "ARN" is its base URL.
+            with _http_request(self._runtime_arn, session_id, payload, accept="application/json") as http_resp:
+                text = http_resp.read().decode()
+            try:
+                parsed = json.loads(text) if text else {}
+            except json.JSONDecodeError:
+                parsed = text
+            if not isinstance(parsed, dict):
+                raise RuntimeBadResponse(session_id)
+            return parsed
         resp = client.invoke_agent_runtime(
             agentRuntimeArn=self._runtime_arn,
             runtimeSessionId=_runtime_session_id(session_id),
@@ -1826,18 +1843,18 @@ def _build_reader() -> LedgerReader | None:
     table_name = os.environ.get("RUN_LEDGER_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_table
 
-    return LedgerReader(boto3.resource("dynamodb").Table(table_name))
+    return LedgerReader(open_table(table_name, key="run_ledger"))
 
 
 def _build_title_store() -> SessionTitleStore | None:
     table_name = os.environ.get("RUN_LEDGER_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_resource
 
-    return SessionTitleStore(boto3.resource("dynamodb"), table_name)
+    return SessionTitleStore(open_resource({table_name: "run_ledger"}), table_name)
 
 
 def _build_work_product_reader() -> WorkProductReader | None:
@@ -1846,9 +1863,9 @@ def _build_work_product_reader() -> WorkProductReader | None:
     table_name = os.environ.get("STRANDLY_WORK_PRODUCT_TABLE")
     if not table_name:
         return None
-    import boto3
+    from strandly.platform.tables import open_table
 
-    return WorkProductReader(boto3.resource("dynamodb").Table(table_name))
+    return WorkProductReader(open_table(table_name, key="work_product"))
 
 
 def _build_invoker() -> RuntimeInvoker | None:
